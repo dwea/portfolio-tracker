@@ -174,11 +174,19 @@
         },
         {
           "ticker": "VTI",
-          "shares": 115,
+          "shares": 58,
           "name": "VTI",
-          "targetWeight": 42.3,
-          "weightTriggerAbove": 44,
-          "weightTriggerBelow": 32
+          "targetWeight": 21,
+          "weightTriggerAbove": 26,
+          "weightTriggerBelow": 16
+        },
+        {
+          "ticker": "AVLV",
+          "shares": 223,
+          "name": "AVLV",
+          "targetWeight": 20.5,
+          "weightTriggerAbove": 25,
+          "weightTriggerBelow": 15
         },
         {
           "ticker": "XEF.TO",
