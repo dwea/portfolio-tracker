@@ -624,7 +624,7 @@
 
           {hovered && tradeDots.filter(d => d.ticker === hovered).map((d, i) => {
             const delta = d.sharesAfter - d.sharesBefore;
-            const deltaText = `${delta > 0 ? '+' : ''}${delta.toLocaleString()} shares`;
+            const deltaText = `${delta > 0 ? '+' : ''}${delta.toLocaleString()}`;
             const boxWidth = estimateTextWidth(deltaText) + 10;
             const cx = Math.min(Math.max(d.x, marginLeft + boxWidth / 2), width - marginRight - boxWidth / 2 - 4);
             const cy = d.y - 12;
