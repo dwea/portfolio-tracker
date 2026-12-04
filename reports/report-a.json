@@ -73,7 +73,7 @@
         },
         {
           "ticker": "XBB.TO",
-          "shares": 1017,
+          "shares": 1020,
           "name": "XBB.TO",
           "weightTriggerBelow": 2,
           "targetWeight": 13.8,
@@ -90,7 +90,7 @@
         {
           "ticker": "XDIV.TO",
           "name": "XDIV.TO",
-          "shares": 2626
+          "shares": 2632
         },
         {
           "ticker": "CASH.TO",
@@ -100,10 +100,10 @@
         {
           "ticker": "NVDA.TO",
           "name": "NVDA.TO",
-          "shares": 580
+          "shares": 0
         }
       ],
-      "cash": 7322.5,
+      "cash": 27305,
       "currency": "CAD",
       "dayChangeTrigger": 5,
       "near52WkLow": 0.1,
@@ -123,7 +123,7 @@
         },
         {
           "ticker": "XDIV.TO",
-          "shares": 1146,
+          "shares": 1148,
           "weightTriggerAbove": 27,
           "weightTriggerBelow": 13,
           "name": "XDIV",
@@ -145,7 +145,7 @@
           "targetWeight": 5
         }
       ],
-      "cash": 402.18,
+      "cash": 480.75,
       "currency": "CAD",
       "startingValue": 99000,
       "targetValue": 110000,
@@ -203,9 +203,14 @@
           "ticker": "XDIV.TO",
           "name": "XDIV.TO",
           "shares": 333
+        },
+        {
+          "ticker": "AVLV",
+          "name": "AVLV",
+          "shares": 223
         }
       ],
-      "cash": 798.67,
+      "cash": 798.68,
       "currency": "CAD",
       "dayChangeTrigger": 5,
       "near52WkLow": 0.1,
