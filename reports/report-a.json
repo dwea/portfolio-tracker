@@ -203,11 +203,6 @@
           "ticker": "XDIV.TO",
           "name": "XDIV.TO",
           "shares": 333
-        },
-        {
-          "ticker": "AVLV",
-          "name": "AVLV",
-          "shares": 223
         }
       ],
       "cash": 798.68,
