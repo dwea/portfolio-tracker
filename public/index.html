@@ -345,6 +345,80 @@
       return segments;
     }
 
+    // The snapshot form of a config ticker: snapshots store tickers without
+    // exchange prefixes (TSE:XDIV is held as XDIV.TO). Used to match an edited
+    // holding against its recorded history, and in the CLI commands the
+    // history dialog hands over.
+    function toSnapshotTicker(t) {
+      t = (t || '').toUpperCase();
+      if (t.startsWith('TSE:')) return t.slice(4) + '.TO';
+      if (t.startsWith('NASDAQ:') || t.startsWith('NYSE:')) return t.split(':')[1];
+      return t;
+    }
+
+    // Reconstruct one holding's change history from an account's daily
+    // snapshots — the same derivation scripts/holding-history.ts does: a
+    // change is any recorded day whose share count moves, priced at that day's
+    // stored close (or the previous recorded close when the day itself carries
+    // no price, which is typical for the day a position reaches 0). Returns
+    // the formatted text plus the most recent change's date.
+    function deriveHoldingHistory(history, ticker) {
+      const money = (n) => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      const num = (n) => n.toLocaleString('en-US');
+      const signed = (n) => (n > 0 ? '+' : '') + n.toLocaleString('en-US');
+      const findH = (snap) => (snap || []).find(h => (h.displayTicker || h.ticker || '').toUpperCase() === ticker);
+      let seen = false, prevShares = null, prevPrice = null;
+      const events = [];
+      (history || []).forEach(pt => {
+        const h = findH(pt.snapshot);
+        if (h) seen = true;
+        const shares = h ? (h.shares || 0) : 0;
+        const price = h && typeof h.price === 'number' ? h.price : null;
+        if (prevShares === null) {
+          if (shares > 0) events.push({ date: pt.date, delta: shares, before: 0, after: shares, price, note: null, opening: true });
+        } else if (shares !== prevShares) {
+          let p = price, note = null;
+          if (p === null && prevPrice !== null) { p = prevPrice; note = 'priced at the previous recorded close — this day carries no price'; }
+          events.push({ date: pt.date, delta: shares - prevShares, before: prevShares, after: shares, price: p, note, opening: false });
+        }
+        prevShares = shares;
+        if (price !== null) prevPrice = price;
+      });
+      if (!seen) return { text: 'No snapshots record this holding yet — history starts with the first report run that includes it.', lastEventDate: null };
+      if (events.length === 0) return { text: 'No changes recorded — the share count never moves in the snapshots we have.', lastEventDate: null };
+      const lines = [];
+      let held = 0, costBasis = 0, realized = 0, bought = 0, sold = 0, unpriced = 0;
+      events.forEach(e => {
+        const kind = e.opening ? 'open' : (e.delta > 0 ? 'buy ' : 'sell');
+        const priceStr = e.price !== null ? `@ ${money(e.price)}` : '@ price unknown';
+        const value = e.price !== null ? e.price * e.after : null;
+        let realizedStr = '';
+        if (e.price === null) unpriced++;
+        else if (e.delta > 0) { costBasis += e.delta * e.price; bought += e.delta; }
+        else {
+          const avg = held > 0 ? costBasis / held : 0;
+          const gain = Math.abs(e.delta) * (e.price - avg);
+          realized += gain; costBasis -= Math.abs(e.delta) * avg; sold += Math.abs(e.delta);
+          realizedStr = `   realized ${gain >= 0 ? '+' : ''}${money(gain)}`;
+        }
+        held = e.after;
+        if (held === 0) costBasis = 0;
+        lines.push(`${e.date}  ${kind} ${signed(e.delta).padStart(8)}  hold ${num(e.after).padStart(8)}  ${priceStr.padEnd(14)} value ${value !== null ? money(value) : '—'}${realizedStr}`);
+        if (e.note) lines.push(`             (${e.note})`);
+      });
+      let lastPrice = null;
+      [...(history || [])].reverse().forEach(pt => { if (lastPrice === null) { const h = findH(pt.snapshot); if (h && typeof h.price === 'number') lastPrice = h.price; } });
+      let summary = `\nSummary: bought ${num(bought)}, sold ${num(sold)} · realized ${realized >= 0 ? '+' : ''}${money(realized)}`;
+      if (held > 0) {
+        summary += ` · still holding ${num(held)} at avg cost ${money(costBasis / held)}`;
+        if (lastPrice !== null) summary += `, unrealized ${money(lastPrice * held - costBasis)} at the last recorded price ${money(lastPrice)}`;
+      } else summary += ' · position closed';
+      lines.push(summary);
+      lines.push('Average cost is reconstructed from recorded changes only — a position already held when the\nrecord begins is costed at its first recorded price, and gains before that are not knowable.');
+      if (unpriced > 0) lines.push(`${unpriced} change(s) could not be priced and are excluded from the gain figures.`);
+      return { text: lines.join('\n'), lastEventDate: events[events.length - 1].date };
+    }
+
     function formatMoney(value, currency) {
       const symbol = currency === 'CAD' ? 'C$' : '$';
       const sign = value < 0 ? '-' : '';
@@ -1311,6 +1385,45 @@
         }
       };
 
+      const [historyDialog, setHistoryDialog] = useState(null); // null | {ticker, accountName, loading|error|text, commands}
+      const [historyCopied, setHistoryCopied] = useState(false);
+
+      const openHoldingHistory = async (account, stock) => {
+        const ticker = toSnapshotTicker(stock.ticker || stock.name || '');
+        const slug = currentFilename ? currentFilename.replace(/\.json$/, '') : config.reportName.toLowerCase().replace(/[^a-z0-9]/g, '-');
+        const base = { ticker, accountName: account.name };
+        if (!currentFilename) {
+          setHistoryDialog({ ...base, error: 'Save this report first — the history lives in the saved daily snapshots.' });
+          return;
+        }
+        setHistoryDialog({ ...base, loading: true });
+        try {
+          const resp = await fetch(`/api/chart-data/${currentFilename}?days=all`);
+          const result = await resp.json();
+          if (!resp.ok) throw new Error(result.error || 'Failed to load history');
+          const chart = (result.charts || []).find(c => c.name === account.name);
+          if (!chart || !chart.history) throw new Error(`No recorded history for ${account.name} yet.`);
+          const { text, lastEventDate } = deriveHoldingHistory(chart.history, ticker);
+          const acctArg = /\s/.test(account.name) ? `"${account.name}"` : account.name;
+          const viewCmd = `npx tsx scripts/holding-history.ts ${slug} ${acctArg} ${ticker}`;
+          let commands = `# View this history any time:\n${viewCmd}\n\n# Move a change to its true date (dry run first — add --apply to write):\n${viewCmd} move <recorded-date> <true-date>`;
+          if (lastEventDate) commands += `\n\n# e.g. the most recent change above:\n${viewCmd} move ${lastEventDate} <true-date>`;
+          setHistoryDialog({ ...base, text, commands });
+        } catch (err) {
+          setHistoryDialog({ ...base, error: err.message });
+        }
+      };
+
+      const copyHistoryCommands = () => {
+        if (!historyDialog?.commands) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(historyDialog.commands).then(() => {
+            setHistoryCopied(true);
+            setTimeout(() => setHistoryCopied(false), 2500);
+          }).catch(() => {});
+        }
+      };
+
       const [smsLoading, setSmsLoading] = useState(false);
       const [smsResult, setSmsResult] = useState(null); // { ok, error }
 
@@ -2135,6 +2248,7 @@
                           {actionText}
                         </span>
                         {rationale && <button className="hi-info" style={{flexShrink:0}} onClick={() => setRationalePopup({ticker: stock.name || stock.ticker, rationale})} title="Strategy rationale">ⓘ</button>}
+                        <button className="btn btn-secondary btn-sm" style={{flexShrink:0}} onClick={() => openHoldingHistory(account, stock)} title="Recorded change history for this holding">History</button>
                         <button className="btn btn-danger btn-sm" style={{flexShrink:0}} onClick={() => removeHolding(accIdx, stockIdx)}>×</button>
                       </div>
                     );
@@ -2569,6 +2683,30 @@
                   onClick={e => e.target.select()}
                   style={{width:'100%',height:'320px',fontFamily:'monospace',fontSize:'0.72rem',border:'1px solid #ccc',borderRadius:'4px',padding:'0.5rem',resize:'vertical'}}
                 />
+              </div>
+            </div>
+          )}
+
+          {/* Holding history dialog */}
+          {historyDialog && (
+            <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.45)',display:'flex',alignItems:'center',justifyContent:'center',zIndex:1000}} onClick={() => setHistoryDialog(null)}>
+              <div style={{background:'#fff',borderRadius:'8px',padding:'1.25rem',maxWidth:'720px',width:'92%',maxHeight:'88vh',overflowY:'auto',boxShadow:'0 8px 32px rgba(0,0,0,0.2)'}} onClick={e => e.stopPropagation()}>
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'0.6rem'}}>
+                  <strong style={{fontSize:'0.9rem'}}>{historyDialog.ticker} — {historyDialog.accountName} · recorded history</strong>
+                  <button className="btn btn-secondary btn-sm" onClick={() => setHistoryDialog(null)}>Close</button>
+                </div>
+                {historyDialog.loading && <p style={{fontSize:'0.8rem',color:'#666'}}>Loading history…</p>}
+                {historyDialog.error && <p style={{fontSize:'0.8rem',color:'#dc2626'}}>{historyDialog.error}</p>}
+                {historyDialog.text && (
+                  <React.Fragment>
+                    <pre style={{fontFamily:'monospace',fontSize:'0.72rem',lineHeight:1.5,background:'#f9fafb',border:'1px solid #e5e7eb',borderRadius:'4px',padding:'0.6rem',overflowX:'auto',margin:0}}>{historyDialog.text}</pre>
+                    <p style={{fontSize:'0.78rem',color:'#374151',margin:'0.7rem 0 0.3rem'}}>To move a change to its true date, run this in the project folder on the mini:</p>
+                    <pre style={{fontFamily:'monospace',fontSize:'0.72rem',lineHeight:1.5,background:'#f9fafb',border:'1px solid #e5e7eb',borderRadius:'4px',padding:'0.6rem',overflowX:'auto',margin:0}}>{historyDialog.commands}</pre>
+                    <div style={{marginTop:'0.6rem'}}>
+                      <button className="btn btn-primary btn-sm" onClick={copyHistoryCommands}>{historyCopied ? 'Copied ✓' : 'Copy commands'}</button>
+                    </div>
+                  </React.Fragment>
+                )}
               </div>
             </div>
           )}
