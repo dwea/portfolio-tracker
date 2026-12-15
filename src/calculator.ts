@@ -1,8 +1,124 @@
 import YahooFinance from 'yahoo-finance2';
 import { Account, Holding, AccountData, HoldingData, QuoteData } from './types.js';
 import { calculateRebalance } from './rebalancer.js';
+import { marketDateString } from './market-time.js';
 
-const yf = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
+// fulldayPrice/fulldayChange are Yahoo's live full-day (extended + overnight +
+// weekend) fields. They are not in yahoo-finance2's schema, so they must be
+// requested by name with option validation off; logOptionsErrors is silenced
+// so the unknown field names don't dump a schema error on every fetch.
+const yf = new YahooFinance({
+  suppressNotices: ['yahooSurvey'],
+  validation: { logOptionsErrors: false },
+});
+
+const QUOTE_FIELDS = [
+  'symbol', 'currency', 'exchange', 'marketState',
+  'regularMarketPrice', 'regularMarketPreviousClose', 'regularMarketTime',
+  'preMarketPrice', 'preMarketTime',
+  'postMarketPrice', 'postMarketTime',
+  'extendedMarketPrice', 'extendedMarketTime',
+  'fulldayPrice', 'fulldayChange', 'fulldayChangePercent',
+  'fiftyTwoWeekHigh', 'fiftyTwoWeekLow', 'fiftyDayAverage', 'twoHundredDayAverage',
+];
+
+async function fetchYahooQuotes(symbols: string | string[]): Promise<any> {
+  return yf.quote(symbols as any, { fields: QUOTE_FIELDS as any }, {
+    validateOptions: false,
+    validateResult: false,
+  } as any);
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function asDate(value: unknown): Date | null {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value;
+  if (typeof value === 'number' && value > 0) {
+    // Yahoo timestamps are epoch seconds; yahoo-finance2 normally converts
+    // them to Dates, but with result validation off be liberal in what we take.
+    const date = new Date(value < 1e12 ? value * 1000 : value);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  if (typeof value === 'string') {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  return null;
+}
+
+export interface SelectedQuotePrice {
+  price: number;
+  previousClose: number;
+  marketState?: string;
+  priceSource: string;
+  priceTime?: string;
+}
+
+// Pick the latest tradeable price Yahoo is showing, not just the regular
+// session print. regularMarketPrice freezes at the 4 PM close; the impact of
+// pre/post-market, the 23/5 overnight session, and Bruce ATS weekend trading
+// only shows up in pre/post/extendedMarketPrice and, in the off-hours states
+// (POSTPOST/PREPRE/CLOSED), in fulldayPrice.
+//
+// previousClose is the base the day change is measured from: on the regular
+// session's own calendar day (ET) that is the prior close, so an evening
+// post-market price still shows the full day's move. Once the ET date has
+// rolled past the last regular session — overnight, pre-market, or the
+// weekend — the base becomes that last regular close, so the change reads as
+// the overnight/weekend move and a TSX holding with no weekend trading reads
+// as unchanged rather than repeating Friday's move all weekend.
+export function selectQuotePrice(result: any, now: Date = new Date()): SelectedQuotePrice | null {
+  const regularPrice = asNumber(result?.regularMarketPrice);
+  if (regularPrice === null) return null;
+
+  const regularTime = asDate(result.regularMarketTime);
+  const state = typeof result.marketState === 'string' ? result.marketState : undefined;
+
+  const candidates: Array<{ source: string; price: number | null; time: Date | null }> =
+    state === 'PRE'
+      ? [
+          { source: 'pre', price: asNumber(result.preMarketPrice), time: asDate(result.preMarketTime) },
+          { source: 'extended', price: asNumber(result.extendedMarketPrice), time: asDate(result.extendedMarketTime) },
+          { source: 'fullday', price: asNumber(result.fulldayPrice), time: null },
+        ]
+      : state === 'POST'
+        ? [
+            { source: 'post', price: asNumber(result.postMarketPrice), time: asDate(result.postMarketTime) },
+            { source: 'extended', price: asNumber(result.extendedMarketPrice), time: asDate(result.extendedMarketTime) },
+            { source: 'fullday', price: asNumber(result.fulldayPrice), time: null },
+          ]
+        : state === 'POSTPOST' || state === 'PREPRE' || state === 'CLOSED'
+          ? [
+              { source: 'fullday', price: asNumber(result.fulldayPrice), time: null },
+              { source: 'extended', price: asNumber(result.extendedMarketPrice), time: asDate(result.extendedMarketTime) },
+              { source: 'post', price: asNumber(result.postMarketPrice), time: asDate(result.postMarketTime) },
+              { source: 'pre', price: asNumber(result.preMarketPrice), time: asDate(result.preMarketTime) },
+            ]
+          : [];
+
+  // Sanity band: overnight/weekend venues cap trades ~20% from the reference
+  // price, so a latest price wildly away from the regular close is bad data,
+  // not a trade — fall back to the regular print rather than mark to it.
+  const chosen = candidates.find(c =>
+    c.price !== null && Math.abs(c.price / regularPrice - 1) <= 0.30
+  );
+
+  const sameMarketDate = regularTime !== null &&
+    marketDateString(regularTime) === marketDateString(now);
+  const previousClose = sameMarketDate
+    ? (asNumber(result.regularMarketPreviousClose) ?? regularPrice)
+    : regularPrice;
+
+  return {
+    price: chosen?.price ?? regularPrice,
+    previousClose,
+    marketState: state,
+    priceSource: chosen?.source ?? 'regular',
+    priceTime: (chosen?.time ?? regularTime)?.toISOString(),
+  };
+}
 
 const QUOTE_CACHE = new Map<string, QuoteData>();
 let USD_TO_CAD = 1.4;
@@ -30,9 +146,10 @@ function delay(ms: number): Promise<void> {
 
 async function getExchangeRate(): Promise<number> {
   try {
-    const result = await yf.quote('CADUSD=X');
-    if (result?.regularMarketPrice) {
-      USD_TO_CAD = 1 / result.regularMarketPrice;
+    const result = await fetchYahooQuotes('CADUSD=X');
+    const selected = selectQuotePrice(result);
+    if (selected) {
+      USD_TO_CAD = 1 / selected.price;
     }
   } catch (e) {
     console.log('Failed to fetch exchange rate, using cached:', USD_TO_CAD);
@@ -56,17 +173,19 @@ export async function pingYahoo(ticker: string = 'AAPL'): Promise<void> {
   console.log(`Pinging Yahoo Finance with ticker: ${yahooTicker}...`);
 
   try {
-    const result = await yf.quote(yahooTicker);
+    const result = await fetchYahooQuotes(yahooTicker);
+    const selected = selectQuotePrice(result);
 
-    if (!result?.regularMarketPrice) {
+    if (!selected) {
       console.error(`❌ Received response but no valid data for ${yahooTicker}`);
       process.exit(1);
     }
 
     console.log(`✅ SUCCESS! Yahoo Finance is responding.`);
     console.log(`   Ticker: ${yahooTicker}`);
-    console.log(`   Price: $${result.regularMarketPrice} ${result.currency}`);
-    console.log(`   Previous Close: $${result.regularMarketPreviousClose}`);
+    console.log(`   Latest Price: $${selected.price} ${result.currency} (${selected.priceSource}, ${selected.marketState ?? 'unknown state'})`);
+    console.log(`   Regular Price: $${result.regularMarketPrice} ${result.currency}`);
+    console.log(`   Previous Close (change base): $${selected.previousClose}`);
     console.log(`\n✓ You are NOT rate limited - safe to run reports!`);
     process.exit(0);
 
@@ -90,7 +209,7 @@ async function fetchQuoteChunk(uncachedTickers: string[], yahooTickers: string[]
     }
 
     try {
-      const results = await yf.quote(yahooTickers);
+      const results = await fetchYahooQuotes(yahooTickers);
       const resultsArr = Array.isArray(results) ? results : [results];
 
       if (!resultsArr || resultsArr.length === 0) {
@@ -109,22 +228,26 @@ async function fetchQuoteChunk(uncachedTickers: string[], yahooTickers: string[]
         const yahooTicker = yahooTickers[i];
         const result = resultBySymbol.get(yahooTicker.toUpperCase());
 
-        if (!result?.regularMarketPrice) {
+        const selected = result ? selectQuotePrice(result) : null;
+        if (!selected) {
           console.warn(`⚠ No valid data for ${originalTicker}, skipping`);
           continue;
         }
 
         const quote: QuoteData = {
-          price: result.regularMarketPrice,
-          previousClose: result.regularMarketPreviousClose || result.regularMarketPrice,
+          price: selected.price,
+          previousClose: selected.previousClose,
           currency: result.currency || 'CAD',
+          marketState: selected.marketState,
+          priceSource: selected.priceSource,
+          priceTime: selected.priceTime,
           fiftyTwoWeekHigh: result.fiftyTwoWeekHigh ?? undefined,
           fiftyTwoWeekLow: result.fiftyTwoWeekLow ?? undefined,
           fiftyDayAverage: result.fiftyDayAverage ?? undefined,
           twoHundredDayAverage: result.twoHundredDayAverage ?? undefined,
         };
 
-        console.log(`✓ Quote for ${originalTicker}: $${quote.price} ${quote.currency}`);
+        console.log(`✓ Quote for ${originalTicker}: $${quote.price} ${quote.currency} (${quote.priceSource})`);
         QUOTE_CACHE.set(originalTicker, quote);
       }
 
@@ -225,6 +348,9 @@ export async function calculateAccount(account: Account): Promise<AccountData> {
       triggered: false, // Will set after trigger checks
       lookupFailed: quote.lookupFailed,
       manualPriceUsed,
+      marketState: manualPriceUsed ? undefined : quote.marketState,
+      priceSource: manualPriceUsed ? 'manual' : quote.priceSource,
+      priceTime: manualPriceUsed ? undefined : quote.priceTime,
       fiftyTwoWeekHigh: quote.fiftyTwoWeekHigh ? quote.fiftyTwoWeekHigh * convFactor : undefined,
       fiftyTwoWeekLow: quote.fiftyTwoWeekLow ? quote.fiftyTwoWeekLow * convFactor : undefined,
       fiftyDayAverage: quote.fiftyDayAverage ? quote.fiftyDayAverage * convFactor : undefined,

@@ -126,25 +126,51 @@ still does. In BC wall-clock terms the reports therefore run an hour later in
 winter than in summer (e.g. the "30 minutes after the open" report is at
 7:00 AM BC in summer, 8:00 AM BC in winter).
 
+Snapshot dates are market (ET) dates too (`src/market-time.ts`), not UTC —
+a Saturday-evening capture in BC is Saturday's history point.
+
+## Extended-hours and weekend pricing
+
+US stocks trade 23 hours a day on weekdays (Nasdaq/NYSE Arca overnight
+session 9:00 PM-4:00 AM ET since Dec 6, 2026, one-hour pause 8:00-9:00 PM)
+and through the weekend on Bruce ATS (Fri 8:00 PM-Mon 4:00 AM ET since
+Dec 11, 2026). Yahoo's `regularMarketPrice` freezes at the 4:00 PM close and
+does not show any of that; the live full-day price is in `fulldayPrice`
+(plus `preMarketPrice`/`postMarketPrice` in those sessions), which must be
+requested by name — it is not in yahoo-finance2's schema.
+`selectQuotePrice` in `src/calculator.ts` picks the latest session price and
+the change base: prior close on the regular session's own ET day, last
+regular close once the ET date has rolled past it (overnight, pre-market,
+weekend), so weekend change reads against Friday's close and TSX holdings
+read unchanged on weekends. A latest price more than 30% from the regular
+close is treated as bad data and ignored.
+
+Daily tracking includes weekends: `getHistory` no longer drops
+Saturday/Sunday rows, and server.js captures a silent snapshot for every
+enabled report Saturday and Sunday at 17:00 ET (`runner.ts snapshot`, no
+report sent, no last-report files). Viewing the charts on a weekend also
+refreshes that day's point with live quotes, as on weekdays. Weekend prices
+can be thin ATS prints; they are recorded as Yahoo shows them.
+
 ## Market status pill
 
 The top bar in `public/index.html` shows a market-status pill
 (`MarketStatus`, in the top-bar actions, so it is visible on the Portfolios
 list and in the editor). It is computed in the browser from the viewer's
 clock, in America/Toronto, the same market-time convention as the schedules.
-Regular session 9:30 AM-4:00 PM ET, Mon-Fri; early closes end 1:00 PM ET.
+The TSX side is regular session only (9:30 AM-4:00 PM ET, Mon-Fri; early
+closes end 1:00 PM ET). The US side is session-aware: pre-market, regular,
+post-market, the 8:00-9:00 PM pause, overnight, and weekend trading.
 
-When the US (NYSE) and Toronto (TSX) agree it shows one line ("Markets open
-· Closes in 3h 12m", "Markets closed · Opens in 2h 5m", or "Opens Mon 9:30
-AM" when the next open is a later day). When they differ it shows both
-("US closed · opens Mon 9:30 AM | TSX open · closes in 5h"). It refreshes
-every 30 seconds.
+When both markets are in the regular session together it shows one line
+("Markets open · Closes in 3h 12m"). Otherwise it shows both segments
+("US weekend trading · ends Mon 4 AM | TSX closed · opens Mon 9:30 AM").
+It refreshes every 30 seconds.
 
 Holidays and early closes live in `MARKET_HOLIDAYS_US` and
 `MARKET_HOLIDAYS_TSX` in `public/index.html`, checked against the NYSE and
 TMX calendars in Nov 2026 and covering 2026-2027. Extend the tables each
 year; a date past the tables is treated as a regular weekday. The logic is
-pure functions (`exchangeStatus`, `etParts`, `marketSegment`) with no
-network dependency, so a Yahoo outage cannot break it. Verified against
-fixed instants (regular open/close, weekends, US-only and TSX-only holidays,
-early closes, split Christmas week) before merging.
+pure functions (`exchangeStatus`, `usSessionStatus`, `etParts`,
+`marketSegment`) with no network dependency, so a Yahoo outage cannot break
+it.

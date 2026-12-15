@@ -22,7 +22,9 @@ export interface Account {
 
 export interface Schedule {
   when: string;
-  format: 'short' | 'detailed' | 'rebalance';
+  // 'snapshot' captures the daily history point without sending a report —
+  // used for silent weekend tracking.
+  format: 'short' | 'detailed' | 'rebalance' | 'charts' | 'snapshot';
   chart?: 'none' | 'image' | 'image-only';
 }
 
@@ -41,6 +43,7 @@ export interface FormatOptions {
 
 export interface Report {
   reportName: string;
+  enabled?: boolean;
   schedules: Schedule[];
   alertRecipients: string[];
   accounts: Account[];
@@ -63,6 +66,9 @@ export interface HoldingData {
   triggered: boolean;
   lookupFailed?: boolean;
   manualPriceUsed?: boolean; // true if a manually-entered price was used because Yahoo couldn't resolve this ticker
+  marketState?: string;      // Yahoo session state the price came from (REGULAR, POST, PREPRE, ...)
+  priceSource?: string;      // which Yahoo field supplied the price (regular, post, fullday, ...)
+  priceTime?: string;        // ISO timestamp of that price, when Yahoo provides one
   fiftyTwoWeekHigh?: number;
   fiftyTwoWeekLow?: number;
   fiftyDayAverage?: number;
@@ -121,6 +127,9 @@ export interface QuoteData {
   previousClose: number;
   currency: string;
   lookupFailed?: boolean;
+  marketState?: string;
+  priceSource?: string;
+  priceTime?: string;
   fiftyTwoWeekHigh?: number;
   fiftyTwoWeekLow?: number;
   fiftyDayAverage?: number;

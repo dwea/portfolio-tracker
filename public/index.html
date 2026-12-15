@@ -641,11 +641,15 @@
     }
 
     // ── MARKET STATUS (logic) ──────────────────────────────────────────
-    // Clock-based market hours for the US (NYSE) and Toronto (TSX) exchanges.
-    // Regular session 9:30 AM-4:00 PM ET, Mon-Fri. Holidays and early closes
-    // (1:00 PM ET) come from the tables below, checked against the NYSE
-    // holiday calendar and the TMX calendar in Nov 2026. Extend the tables
-    // each year; a date past the tables is treated as a regular weekday.
+    // Clock-based market hours in ET. TSX is regular session only
+    // (9:30 AM-4:00 PM, Mon-Fri). The US side is session-aware since the
+    // Dec 2026 launches: pre-market 4:00-9:30 AM, regular 9:30 AM-4:00 PM,
+    // post-market to 8:00 PM, a one-hour pause, overnight 9:00 PM-4:00 AM
+    // (23/5 exchanges), and Bruce ATS weekend trading Fri 8:00 PM-Mon
+    // 4:00 AM. Holidays and early closes (1:00 PM ET) come from the tables
+    // below, checked against the NYSE holiday calendar and the TMX calendar
+    // in Nov 2026. Extend the tables each year; a date past the tables is
+    // treated as a regular weekday.
     const MARKET_TZ = 'America/Toronto';
     const MARKET_OPEN_MIN = 9 * 60 + 30;        // 9:30 AM ET
     const MARKET_CLOSE_MIN = 16 * 60;           // 4:00 PM ET
@@ -734,6 +738,51 @@
         return label + ' closed \u00b7 opens ' + fmtInMin(st.inMin);
       return label + ' closed \u00b7 opens ' + WEEKDAY_SHORT[st.weekday] + ' 9:30 AM';
     }
+    function kindOffset(table, p, offset) {
+      const parts = p.dateStr.split('-').map(Number);
+      const t = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]) + offset * 86400000);
+      return dayKind(table, t.toISOString().slice(0, 10), t.getUTCDay());
+    }
+    // Session-aware US status: { session, open, text }. `open` means US
+    // stocks are tradeable somewhere Yahoo prices (exchange extended hours
+    // or the weekend ATS), not just in the regular session.
+    function usSessionStatus(now) {
+      const p = etParts(now);
+      const mins = p.minutes;
+      const kind = dayKind(MARKET_HOLIDAYS_US, p.dateStr, p.weekday);
+      const regular = exchangeStatus(MARKET_HOLIDAYS_US, now);
+      const closed = { session: 'closed', open: false, text: marketSegment('US', regular) };
+      const overnight = {
+        session: 'overnight', open: true,
+        text: 'US overnight \u00b7 pre-market ' + fmtInMin(mins >= 21 * 60 ? 24 * 60 - mins + 4 * 60 : 4 * 60 - mins),
+      };
+
+      // Bruce ATS weekend session: Fri 8:00 PM to Mon 4:00 AM ET.
+      if ((p.weekday === 5 && mins >= 20 * 60) || p.weekday === 6 || p.weekday === 0 ||
+          (p.weekday === 1 && mins < 4 * 60))
+        return { session: 'weekend', open: true, text: 'US weekend trading \u00b7 ends Mon 4 AM' };
+
+      if (kind === 'closed') {
+        // Holiday: only the overnight session into the next trading day runs.
+        const tomorrow = kindOffset(MARKET_HOLIDAYS_US, p, 1);
+        if (mins >= 21 * 60 && (tomorrow === 'open' || tomorrow === 'early')) return overnight;
+        return closed;
+      }
+
+      const closeMin = kind === 'early' ? MARKET_EARLY_CLOSE_MIN : MARKET_CLOSE_MIN;
+      const postEndMin = kind === 'early' ? 17 * 60 : 20 * 60;
+      if (mins >= MARKET_OPEN_MIN && mins < closeMin)
+        return { session: 'regular', open: true, text: marketSegment('US', regular) };
+      if (mins >= 4 * 60 && mins < MARKET_OPEN_MIN)
+        return { session: 'pre', open: true, text: 'US pre-market \u00b7 regular opens ' + fmtInMin(MARKET_OPEN_MIN - mins) };
+      if (mins >= closeMin && mins < postEndMin)
+        return { session: 'post', open: true, text: 'US post-market \u00b7 pause ' + fmtInMin(postEndMin - mins) };
+      if (mins >= postEndMin && mins < 21 * 60)
+        return { session: 'paused', open: false, text: 'US paused \u00b7 overnight ' + fmtInMin(21 * 60 - mins) };
+      // Overnight 9:00 PM-4:00 AM. The session into a holiday does not run.
+      if (mins >= 21 * 60 && kindOffset(MARKET_HOLIDAYS_US, p, 1) === 'closed') return closed;
+      return overnight;
+    }
     // ── end market status logic ──
 
     function MarketStatus() {
@@ -742,22 +791,27 @@
         const id = setInterval(() => setNow(new Date()), 30000);
         return () => clearInterval(id);
       }, []);
-      const us = exchangeStatus(MARKET_HOLIDAYS_US, now);
+      const usRegular = exchangeStatus(MARKET_HOLIDAYS_US, now);
+      const us = usSessionStatus(now);
       const tsx = exchangeStatus(MARKET_HOLIDAYS_TSX, now);
-      const same = us.open === tsx.open && us.inMin === tsx.inMin && us.dayOffset === tsx.dayOffset && us.early === tsx.early;
+      // One combined line only when both are in the regular session together;
+      // any US extended/weekend session gets its own segment.
+      const same = us.session === 'regular' && usRegular.open === tsx.open &&
+        usRegular.inMin === tsx.inMin && usRegular.dayOffset === tsx.dayOffset &&
+        usRegular.early === tsx.early;
       if (same) {
-        const text = us.open
-          ? 'Markets open \u00b7 Closes ' + fmtInMin(us.inMin) + (us.early ? ' (early close 1:00 PM)' : '')
-          : 'Markets closed \u00b7 Opens ' + (us.dayOffset === 0 ? fmtInMin(us.inMin) : WEEKDAY_SHORT[us.weekday] + ' 9:30 AM');
+        const text = usRegular.open
+          ? 'Markets open \u00b7 Closes ' + fmtInMin(usRegular.inMin) + (usRegular.early ? ' (early close 1:00 PM)' : '')
+          : 'Markets closed \u00b7 Opens ' + (usRegular.dayOffset === 0 ? fmtInMin(usRegular.inMin) : WEEKDAY_SHORT[usRegular.weekday] + ' 9:30 AM');
         return (
-          <span className="market-status" title="US (NYSE) and Toronto (TSX) hours, 9:30 AM-4:00 PM ET">
-            <span className={'ms-dot ' + (us.open ? 'open' : 'closed')} />{text}
+          <span className="market-status" title="US extended and weekend sessions; TSX regular hours, ET">
+            <span className={'ms-dot ' + (usRegular.open ? 'open' : 'closed')} />{text}
           </span>
         );
       }
       return (
-        <span className="market-status" title="US (NYSE) and Toronto (TSX) hours, 9:30 AM-4:00 PM ET">
-          <span className="ms-seg"><span className={'ms-dot ' + (us.open ? 'open' : 'closed')} />{marketSegment('US', us)}</span>
+        <span className="market-status" title="US extended and weekend sessions; TSX regular hours, ET">
+          <span className="ms-seg"><span className={'ms-dot ' + (us.open ? 'open' : 'closed')} />{us.text}</span>
           <span aria-hidden="true">|</span>
           <span className="ms-seg"><span className={'ms-dot ' + (tsx.open ? 'open' : 'closed')} />{marketSegment('TSX', tsx)}</span>
         </span>

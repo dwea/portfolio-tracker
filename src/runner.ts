@@ -10,6 +10,7 @@ import { sendTextMessage } from './messenger.js';
 import { generateSparkline } from './sparkline.js';
 import { insertSnapshot, closeDatabase, buildSnapshotHoldings } from './db.js';
 import { generateAccountChart } from './chart-generator.js';
+import { marketDateString } from './market-time.js';
 
 // Load environment variables from .env file
 dotenvConfig();
@@ -33,10 +34,12 @@ const LEGACY_SCHEDULE_TIMES: Record<string, { days: number[]; hour: number; minu
 };
 
 function parseScheduleWhen(when: string): { days: number[]; hour: number; minute: number } | null {
-  // New format: "weekdays-at-7", "daily-at-14"
-  const match = when.match(/^(weekdays|daily)-at-(\d+)$/);
+  // New format: "weekdays-at-7", "daily-at-14", "weekends-at-17"
+  const match = when.match(/^(weekdays|weekends|daily)-at-(\d+)$/);
   if (match) {
-    const days = match[1] === 'weekdays' ? [1, 2, 3, 4, 5] : [0, 1, 2, 3, 4, 5, 6];
+    const days = match[1] === 'weekdays' ? [1, 2, 3, 4, 5]
+      : match[1] === 'weekends' ? [0, 6]
+      : [0, 1, 2, 3, 4, 5, 6];
     return { days, hour: parseInt(match[2]), minute: 0 };
   }
   // Legacy format
@@ -110,7 +113,7 @@ async function log(message: string): Promise<void> {
   console.log(message);
 }
 
-async function generateReport(config: Report, format: 'short' | 'detailed' | 'rebalance' | 'charts'): Promise<ReportData> {
+async function generateReport(config: Report, format: 'short' | 'detailed' | 'rebalance' | 'charts' | 'snapshot'): Promise<ReportData> {
   const accounts: AccountData[] = [];
 
   for (const account of config.accounts) {
@@ -150,6 +153,7 @@ function encryptText(plaintext: string, passphrase: string): string {
 
 async function generateAndSendReport(config: Report, schedule: Schedule, testMode: boolean = false): Promise<void> {
   const { format, chart = 'none' } = schedule;
+  const snapshotOnly = format === 'snapshot';
   // Same slug as the report file and last-report-<slug>.txt — also the key
   // history rows are stored under (see db.ts reportSlug).
   const reportSlug = config.reportName.toLowerCase().replace(/[^a-z0-9]/g, '-');
@@ -160,10 +164,14 @@ async function generateAndSendReport(config: Report, schedule: Schedule, testMod
     reportData = await generateReport(config, format);
   } catch (error: any) {
     await log(`✗ ${error.message}`);
-    const errorMessage = 'unable to retrieve quotes, no response from yahoo';
-    if (config.alertRecipients.length > 0) {
-      await sendTextMessage(config.alertRecipients, errorMessage, testMode, log);
-      await log(`✓ Sent error notification to ${config.alertRecipients.length} recipient(s)`);
+    // A silent snapshot capture stays silent on failure too — no weekend
+    // error notifications for a history point nobody asked to be told about.
+    if (!snapshotOnly) {
+      const errorMessage = 'unable to retrieve quotes, no response from yahoo';
+      if (config.alertRecipients.length > 0) {
+        await sendTextMessage(config.alertRecipients, errorMessage, testMode, log);
+        await log(`✓ Sent error notification to ${config.alertRecipients.length} recipient(s)`);
+      }
     }
     return;
   }
@@ -173,11 +181,12 @@ async function generateAndSendReport(config: Report, schedule: Schedule, testMod
     await mkdir(dataDir, { recursive: true });
   }
 
-  // Capture daily snapshot to database
+  // Capture daily snapshot to database. The date is the market (ET) date,
+  // not UTC: a Saturday-evening capture in BC is still Saturday's point.
   if (!testMode) {
     try {
       const now = new Date();
-      const dateStr = now.toISOString().split('T')[0]; // YYYY-MM-DD
+      const dateStr = marketDateString(now);
       const timestamp = now.toISOString();
 
       for (const account of reportData.accounts) {
@@ -198,6 +207,13 @@ async function generateAndSendReport(config: Report, schedule: Schedule, testMod
     } catch (error: any) {
       await log(`✗ Error saving snapshot: ${error.message}`);
     }
+  }
+
+  // Silent capture (weekend tracking): history point only — no message, no
+  // last-report files, no charts.
+  if (snapshotOnly) {
+    await closeDatabase();
+    return;
   }
 
   const sparklinePath = join(dataDir, 'sparkline.png');
@@ -312,6 +328,41 @@ async function runScheduled(): Promise<void> {
   }
 }
 
+// Silent history capture for every enabled report (or one named report).
+// server.js runs this Saturday and Sunday at 17:00 ET so weekend trading
+// lands in daily tracking without sending weekend reports.
+async function runSnapshot(reportName?: string): Promise<void> {
+  await log(`=== Snapshot capture${reportName ? `: ${reportName}` : ' (all reports)'} ===`);
+
+  const reportsDir = join(process.cwd(), 'reports');
+  if (!existsSync(reportsDir)) {
+    await log('Reports directory not found');
+    return;
+  }
+
+  const files = (await readdir(reportsDir))
+    .filter(f => f.endsWith('.json') && !f.startsWith('.'))
+    .sort();
+  let captured = 0;
+
+  for (const file of files) {
+    try {
+      const content = await readFile(join(reportsDir, file), 'utf-8');
+      const config: Report = JSON.parse(content);
+      if (config.enabled === false) continue;
+      if (reportName && config.reportName !== reportName) continue;
+      await generateAndSendReport(config, { when: 'snapshot', format: 'snapshot' }, false);
+      captured++;
+    } catch (error) {
+      await log(`✗ Error processing ${file}: ${error}`);
+    }
+  }
+
+  if (captured === 0) {
+    await log(reportName ? `✗ Report "${reportName}" not found` : 'No enabled reports to snapshot');
+  }
+}
+
 async function runManual(
   reportName: string,
   format: 'short' | 'detailed' | 'rebalance' | 'charts' = 'detailed',
@@ -341,7 +392,7 @@ async function runManual(
 // Parse command line arguments
 function parseArgs(): {
   mode: string;
-  format?: 'short' | 'detailed' | 'rebalance';
+  format?: 'short' | 'detailed' | 'rebalance' | 'charts';
   chart: 'none' | 'image' | 'image-only';
   isTest: boolean;
 } {
@@ -376,12 +427,15 @@ if (mode === 'ping') {
   pingYahoo(ticker).catch(console.error);
 } else if (mode === 'scheduled') {
   runScheduled().catch(console.error);
+} else if (mode === 'snapshot') {
+  runSnapshot(process.argv[3]).catch(console.error);
 } else if (mode) {
   runManual(mode, format || 'detailed', chart, isTest).catch(console.error);
 } else {
   console.log('Usage:');
   console.log('  tsx src/runner.ts ping [ticker]                     # Test Yahoo Finance access');
   console.log('  tsx src/runner.ts scheduled                         # Run scheduled reports');
+  console.log('  tsx src/runner.ts snapshot ["Report Name"]          # Silent history capture, no report sent');
   console.log('  tsx src/runner.ts "Report Name" [short|detailed] [test]');
   console.log('');
   console.log('Examples:');

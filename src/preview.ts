@@ -8,6 +8,7 @@ import { formatShort, formatDetailed, formatRebalanceReport } from './formatter.
 import { generateSparkline } from './sparkline.js';
 import { generateAccountChart } from './chart-generator.js';
 import { insertSnapshot, buildSnapshotHoldings, reportSlug } from './db.js';
+import { marketDateString } from './market-time.js';
 
 // Redirect all console.log to stderr so only the formatted message goes to stdout
 const origLog = console.log;
@@ -61,7 +62,7 @@ async function runPreview(): Promise<void> {
     // Refresh today's snapshot with the live quotes fetched above, so the chart's
     // last data point reflects current prices rather than whatever was last saved.
     const now = new Date();
-    const dateStr = now.toISOString().split('T')[0];
+    const dateStr = marketDateString(now);
     const timestamp = now.toISOString();
     for (const account of accounts) {
       await insertSnapshot(

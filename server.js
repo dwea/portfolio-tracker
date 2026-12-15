@@ -11,6 +11,7 @@ import { promisify } from 'util';
 import crypto from 'crypto';
 import cron from 'node-cron';
 import { getHistory, insertSnapshot, buildSnapshotHoldings, reportSlug } from './src/db.js';
+import { marketDateString } from './src/market-time.js';
 
 const execAsync = promisify(exec);
 const anthropic = new Anthropic(); // reads ANTHROPIC_API_KEY from .env
@@ -157,10 +158,10 @@ function parseToCron(scheduleWhen) {
     return scheduleWhen;
   }
 
-  // New format: "weekdays-at-7", "daily-at-14"
-  const match = scheduleWhen.match(/^(weekdays|daily)-at-(\d+)$/);
+  // New format: "weekdays-at-7", "daily-at-14", "weekends-at-17"
+  const match = scheduleWhen.match(/^(weekdays|weekends|daily)-at-(\d+)$/);
   if (match) {
-    const days = match[1] === 'weekdays' ? '1-5' : '*';
+    const days = match[1] === 'weekdays' ? '1-5' : match[1] === 'weekends' ? '0,6' : '*';
     const hour = parseInt(match[2]);
     return `0 ${hour} * * ${days}`;
   }
@@ -311,6 +312,38 @@ function scheduleReport(reportDef) {
   }
 }
 
+// Weekend history capture. US stocks now trade through the weekend (Bruce
+// ATS, Fri 8 PM–Mon 4 AM ET) and Yahoo's fullday price moves with them, so
+// daily tracking needs Saturday and Sunday points. This is deliberately not
+// a report schedule: it captures snapshots silently at 17:00 ET — the same
+// point in the day as the weekday detailed report — without sending weekend
+// notifications or touching the report configs the editor manages.
+let weekendSnapshotJob = null;
+async function runWeekendSnapshots() {
+  console.log('Running weekend snapshot capture');
+  try {
+    const { stdout, stderr } = await execAsync(
+      'npx tsx src/runner.ts snapshot',
+      { cwd: __dirname }
+    );
+    if (stdout) console.log(stdout.trim());
+    if (stderr) console.error(stderr.trim());
+  } catch (error) {
+    console.error('Weekend snapshot capture failed:', error.message);
+    if (error.stdout) console.log(String(error.stdout).trim());
+    if (error.stderr) console.error(String(error.stderr).trim());
+  }
+}
+
+function scheduleWeekendSnapshots() {
+  if (weekendSnapshotJob) return;
+  const cronExpression = '0 17 * * 0,6';
+  console.log(`Scheduling weekend snapshots: ${cronExpression} - ${cronToHuman(cronExpression)}${CRON_ENABLED ? '' : ' [disabled, non-production port]'}`);
+  weekendSnapshotJob = CRON_ENABLED
+    ? cron.schedule(cronExpression, runWeekendSnapshots, { timezone: MARKET_TIMEZONE })
+    : { stop: () => {} };
+}
+
 // Load all reports and schedule them
 async function loadAndScheduleReports() {
   const reportsDir = path.join(__dirname, 'reports');
@@ -331,6 +364,7 @@ async function loadAndScheduleReports() {
       }
     }
 
+    scheduleWeekendSnapshots();
     console.log(`Scheduling complete. ${scheduledJobs.size} report(s) scheduled.`);
 
   } catch (error) {
@@ -813,7 +847,7 @@ app.get('/api/chart-data/:filename', async (req, res) => {
       const grandTotalChangePercent = previousGrandTotal > 0 ? (grandTotalChange / previousGrandTotal) * 100 : 0;
 
       const now = new Date();
-      const dateStr = now.toISOString().split('T')[0];
+      const dateStr = marketDateString(now);
       const timestamp = now.toISOString();
 
       for (const account of liveAccounts) {

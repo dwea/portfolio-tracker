@@ -1,5 +1,5 @@
 import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
-import { readFileSync, writeFileSync, existsSync, openSync, closeSync, unlinkSync, statSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, openSync, closeSync, unlinkSync, statSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { mkdir } from 'fs/promises';
 import type { AccountData, HoldingData } from './types.js';
@@ -44,6 +44,7 @@ function sleep(ms: number): Promise<void> {
 // writing around the same time can race: whichever finishes last overwrites the file with
 // a copy it loaded *before* the other's insert, silently erasing that row.
 async function acquireLock(): Promise<void> {
+  mkdirSync(join(process.cwd(), 'data'), { recursive: true });
   while (true) {
     try {
       closeSync(openSync(LOCK_PATH, 'wx')); // atomic create — fails if the lock already exists
@@ -220,10 +221,12 @@ export async function getHistory(
   if (!db) throw new Error('Failed to initialize database');
 
   try {
-    // strftime('%w', date) is 0=Sunday..6=Saturday — drop weekends since markets
-    // are closed and those points would just flatline the chart. The report
-    // filter matters whenever two reports share an account name (TFSA);
-    // report = null (the legacy /api/history endpoint) reads across reports.
+    // Weekend rows are real points now: US stocks trade overnight (23/5) and
+    // through the weekend on Bruce ATS, and Yahoo's fullday price moves with
+    // them, so Saturday/Sunday snapshots carry the weekend impact instead of
+    // flatlining. The report filter matters whenever two reports share an
+    // account name (TFSA); report = null (the legacy /api/history endpoint)
+    // reads across reports.
     const reportFilter = report !== null
       ? `AND report = '${report.replace(/'/g, "''")}'`
       : '';
@@ -232,7 +235,6 @@ export async function getHistory(
        WHERE account_name = '${accountName.replace(/'/g, "''")}'
        ${reportFilter}
        AND date >= date('now', '-${days} days')
-       AND strftime('%w', date) NOT IN ('0', '6')
        ORDER BY date ASC`
     );
 
