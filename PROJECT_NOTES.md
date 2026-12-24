@@ -193,3 +193,16 @@ year; a date past the tables is treated as a regular weekday. The logic is
 pure functions (`exchangeStatus`, `usSessionStatus`, `etParts`,
 `marketSegment`) with no network dependency, so a Yahoo outage cannot break
 it.
+
+## Config auto-sync to GitHub
+
+The GitHub repo is the shared source of truth for holdings (Muse reads
+report configs from GitHub; there is no inbound access to the mini).
+server.js therefore commits and pushes `reports/*.json` on every config
+save or delete, plus a catch-up sync at startup for edits made while the
+server was down. Production instance only (port 3000); sync failures log
+as `[ConfigSync]` and never fail the save. If a push is rejected because
+main moved (merged PR), it rebases the config commit and retries once.
+Runtime files are never staged, and `reports/.preview-temp.json` is
+gitignored. Commit message matches Dave's convention: "Update holdings
+and cash balances".
