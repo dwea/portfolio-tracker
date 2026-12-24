@@ -867,7 +867,21 @@ app.get('/api/chart-data/:filename', async (req, res) => {
       charts.push({ name: account.name, currency: account.currency || 'CAD', history });
     }
 
-    res.json({ success: true, charts });
+    // Benchmark overlays (S&P 500, TSX, Nasdaq-100, global) for the same
+    // window, so the account total can be read against the market. Failure
+    // here must not take the charts down with it.
+    let benchmarks = [];
+    const allDates = charts.flatMap(c => (c.history || []).map(h => h.date)).sort();
+    if (allDates.length > 0) {
+      try {
+        const { getBenchmarkHistory } = await import('./src/benchmarks.js');
+        benchmarks = await getBenchmarkHistory(allDates[0], allDates[allDates.length - 1]);
+      } catch (benchErr) {
+        console.error('Benchmark history unavailable:', benchErr.message);
+      }
+    }
+
+    res.json({ success: true, charts, benchmarks });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
