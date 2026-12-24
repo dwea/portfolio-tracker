@@ -152,6 +152,25 @@ report sent, no last-report files). Viewing the charts on a weekend also
 refreshes that day's point with live quotes, as on weekdays. Weekend prices
 can be thin ATS prints; they are recorded as Yahoo shows them.
 
+## Chart benchmarks
+
+Interactive charts can overlay dashed benchmark lines so an account's Total
+line can be read against the market: S&P 500, TSX Composite, Nasdaq-100,
+and global equity, toggleable with chips above the chart (S&P 500 and TSX
+on by default). They show in % Change mode as index return since the first
+chart date, and in $ Change mode as what the account's starting total would
+have gained in the index; Total Value mode hides them.
+
+Benchmarks are CAD-listed ETF proxies using Yahoo adjusted closes
+(`src/benchmarks.ts`: VFV.TO, XIC.TO, QQC.TO, XEQT.TO), not raw index
+levels. Adjusted close includes reinvested distributions, so a
+dividend-heavy portfolio is not compared against a price-only index, and
+CAD pricing carries the same currency effect the accounts show. History is
+fetched from Yahoo for the chart window and cached in memory for 6 hours;
+a benchmark failure drops that line instead of failing the chart view.
+Benchmark closes are forward-filled across weekends and holidays to the
+snapshot dates and rebased to the first chart date.
+
 ## Market status pill
 
 The top bar in `public/index.html` shows a market-status pill

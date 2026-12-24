@@ -324,6 +324,47 @@
       return { points, tickers, tickerEvents };
     }
 
+    // Benchmark overlays: index lines aligned to the chart's own dates and
+    // rebased to the first chart date, so "am I beating the market?" reads
+    // directly off the gap to the Total line. Percent mode shows the index
+    // return; dollar mode shows what the account's starting total would have
+    // gained in the index. Value mode hides benchmarks — the account total
+    // line is already dropped there. Benchmark closes are CAD ETF adjusted
+    // closes (see src/benchmarks.ts), forward-filled across weekends and
+    // holidays to the chart's snapshot dates.
+    const BENCHMARK_COLORS = {
+      'VFV.TO': '#2563eb', // S&P 500
+      'XIC.TO': '#dc2626', // TSX Composite
+      'QQC.TO': '#7c3aed', // Nasdaq-100
+      'XEQT.TO': '#0d9488', // Global equity
+    };
+    function buildBenchmarkSeries(points, benchmarks, mode, baselineTotal) {
+      if (!benchmarks || benchmarks.length === 0 || mode === 'value' || !points || points.length === 0) return [];
+      return benchmarks.map(b => {
+        const sorted = [...(b.points || [])].sort((a, c) => a.date.localeCompare(c.date));
+        let idx = 0;
+        let last = null;
+        let base = null;
+        const values = points.map(p => {
+          while (idx < sorted.length && sorted[idx].date <= p.date) {
+            last = sorted[idx].close;
+            idx++;
+          }
+          if (base === null && last !== null) base = last;
+          if (base === null || last === null) return null;
+          const ratio = last / base - 1;
+          return mode === 'dollar' ? baselineTotal * ratio : ratio * 100;
+        });
+        return {
+          symbol: b.symbol,
+          label: b.label,
+          proxy: b.proxy,
+          color: BENCHMARK_COLORS[b.symbol] || '#2563eb',
+          values,
+        };
+      }).filter(b => b.values.some(v => v !== null));
+    }
+
     // A holding's line covers only the days it was actually held (shares > 0).
     // Sold holdings stay in the config at 0 shares, and without this their
     // lines would run on to the right edge tracking a price Dave no longer
@@ -374,17 +415,24 @@
 
     // Inline SVG performance chart. Hovering a line (or its label) brings it to full
     // opacity and the top render layer, subduing every other line to 60% opacity.
-    function InteractiveChart({ name, currency, history, mode = 'percent', width = 800, height = 400, days = 'all' }) {
-      const [hovered, setHovered] = useState(null); // ticker string, 'TOTAL', or null
+    function InteractiveChart({ name, currency, history, mode = 'percent', width = 800, height = 400, days = 'all', benchmarks = [], selectedBenchmarks = null }) {
+      const [hovered, setHovered] = useState(null); // ticker string, 'TOTAL', 'BENCH:<symbol>', or null
 
       const series = React.useMemo(() => buildChartSeries(history, mode), [history, mode]);
+      const benchmarkSeries = React.useMemo(() => {
+        if (!series || !history || history.length === 0) return [];
+        const chosen = selectedBenchmarks
+          ? benchmarks.filter(b => selectedBenchmarks.includes(b.symbol))
+          : benchmarks;
+        return buildBenchmarkSeries(series.points, chosen, mode, history[0].accountTotal || 0);
+      }, [series, history, benchmarks, selectedBenchmarks, mode]);
 
       if (!series || series.points.length === 0) {
         return <div style={{padding: '2rem 1rem', color: '#999', fontSize: '0.8rem', textAlign: 'center'}}>No historical data yet for {name}</div>;
       }
 
       const { points, tickers, tickerEvents } = series;
-      const marginLeft = 60, marginRight = 170, marginTop = 40, marginBottom = 60;
+      const marginLeft = 60, marginRight = 195, marginTop = 40, marginBottom = 60;
       const chartWidth = width - marginLeft - marginRight;
       const formatAxisValue = (v) => (mode === 'dollar' || mode === 'value') ? formatMoney(v, currency) : `${v.toFixed(1)}%`;
       const periodLabel = String(days) === 'all' ? 'Since Earliest Data' : `Past ${days} Days`;
@@ -394,10 +442,10 @@
       // line is dropped from the chart (it still appears in the title) rather than
       // squashing every holding's line flat against the bottom.
       const showTotal = mode !== 'value';
-      const rowCount = tickers.length + (showTotal ? 1 : 0);
+      const rowCount = tickers.length + (showTotal ? 1 : 0) + benchmarkSeries.length;
 
       let minValue = Infinity, maxValue = -Infinity;
-      points.forEach(p => {
+      points.forEach((p, idx) => {
         if (showTotal) {
           minValue = Math.min(minValue, p.totalValue);
           maxValue = Math.max(maxValue, p.totalValue);
@@ -406,6 +454,13 @@
           if (h.shares > 0) {
             minValue = Math.min(minValue, h.value);
             maxValue = Math.max(maxValue, h.value);
+          }
+        });
+        benchmarkSeries.forEach(b => {
+          const v = b.values[idx];
+          if (v !== null && v !== undefined) {
+            minValue = Math.min(minValue, v);
+            maxValue = Math.max(maxValue, v);
           }
         });
       });
@@ -433,25 +488,42 @@
           const lastValue = points[lastIdxs[lastIdxs.length - 1]].holdingsValue.find(hh => hh.ticker === ticker).value;
           const lastSeg = segments[segments.length - 1];
           const endPt = lastSeg[lastSeg.length - 1];
-          return { key: ticker, segments, color: colorFor(ticker), isTotal: false, lastValue,
+          return { key: ticker, display: ticker, segments, color: colorFor(ticker), isTotal: false, lastValue,
             endX: endPt[0], endY: endPt[1] };
         }).filter(Boolean);
 
         const totalSeries = showTotal ? (() => {
           const totalPts = points.map((point, idx) => [indexToX(idx), valueToY(point.totalValue)]);
           const totalLastValue = points[points.length - 1].totalValue;
-          return { key: 'TOTAL', segments: [totalPts], color: '#1a1a1a', isTotal: true, lastValue: totalLastValue,
+          return { key: 'TOTAL', display: 'Total', segments: [totalPts], color: '#1a1a1a', isTotal: true, lastValue: totalLastValue,
             endX: totalPts[totalPts.length - 1][0], endY: totalPts[totalPts.length - 1][1] };
         })() : null;
 
-        const allSeriesRaw = showTotal ? [...tickerSeries, totalSeries] : tickerSeries;
+        const benchSeries = benchmarkSeries.map(b => {
+          const pts = [];
+          let lastValue = null;
+          b.values.forEach((v, idx) => {
+            if (v !== null && v !== undefined) {
+              pts.push([indexToX(idx), valueToY(v)]);
+              lastValue = v;
+            }
+          });
+          if (!pts.length) return null;
+          return { key: 'BENCH:' + b.symbol, display: b.label, segments: [pts], color: b.color,
+            isTotal: false, isBenchmark: true, lastValue,
+            endX: pts[pts.length - 1][0], endY: pts[pts.length - 1][1] };
+        }).filter(Boolean);
+
+        const allSeriesRaw = [...tickerSeries, ...benchSeries, ...(showTotal ? [totalSeries] : [])];
 
         // Total sits in the same stacked label column as every ticker, positioned as close
         // as possible to its own line's last point without overlapping any other label.
         const labelRows = allSeriesRaw.map(s => ({
           key: s.key,
+          display: s.display || s.key,
           color: s.color,
           isTotal: s.isTotal,
+          isBenchmark: !!s.isBenchmark,
           lastValue: s.lastValue,
           endX: s.endX,
           endY: s.endY,
@@ -500,7 +572,7 @@
 
       // Hovered row renders last (on top) so its pill/box never sits under a neighbor's.
       const orderedLabelRows = [...labelRows].sort((a, b) => (a.key === hovered ? 1 : b.key === hovered ? -1 : 0));
-      const displayKey = (key) => key === 'TOTAL' ? 'Total' : key;
+      const displayKey = (row) => row.display || row.key;
 
       // Layout: [connector] … gap … [value, right-aligned] … gap … [label, left-aligned].
       // The value is right-anchored so it grows leftward (away from the label) as it gets
@@ -513,8 +585,8 @@
       const valueRightX = plotRightEdge + GAP_LINE_TO_VALUE + valueColWidth;
       const labelLeftX = valueRightX + GAP_VALUE_TO_LABEL;
 
-      const opacityFor = (key, isTotal) => {
-        if (!hovered) return isTotal ? 1 : 0.6;
+      const opacityFor = (key, isTotal, isBenchmark) => {
+        if (!hovered) return (isTotal || isBenchmark) ? 1 : 0.6;
         return hovered === key ? 1 : 0.6;
       };
       // Value text/background stay fully saturated at rest — only dimmed when a
@@ -522,12 +594,12 @@
       const valueOpacityFor = (key) => (!hovered || hovered === key) ? 1 : 0.5;
       // Lines (and their trade dots) fade to nearly invisible once something else is
       // hovered, so the hovered line stands out clearly instead of competing with bold neighbors.
-      const lineOpacityFor = (key, isTotal) => {
-        if (!hovered) return isTotal ? 1 : 0.6;
+      const lineOpacityFor = (key, isTotal, isBenchmark) => {
+        if (!hovered) return isTotal ? 1 : isBenchmark ? 0.9 : 0.6;
         return hovered === key ? 1 : 0.1;
       };
-      const widthFor = (key, isTotal) => {
-        const base = isTotal ? 2.5 : 1.5;
+      const widthFor = (key, isTotal, isBenchmark) => {
+        const base = isTotal ? 2.5 : isBenchmark ? 2 : 1.5;
         return hovered === key ? base + 1 : base;
       };
 
@@ -558,7 +630,7 @@
                 <polyline key={'hit' + si} points={seg.map(p => p.join(',')).join(' ')} fill="none" stroke="transparent" strokeWidth="14" />
               ))}
               {s.segments.map((seg, si) => (
-                <polyline key={'line' + si} points={seg.map(p => p.join(',')).join(' ')} fill="none" stroke={hovered === s.key ? '#000' : s.color} strokeWidth={widthFor(s.key, s.isTotal)} opacity={lineOpacityFor(s.key, s.isTotal)} />
+                <polyline key={'line' + si} points={seg.map(p => p.join(',')).join(' ')} fill="none" stroke={hovered === s.key ? '#000' : s.color} strokeWidth={widthFor(s.key, s.isTotal, s.isBenchmark)} strokeDasharray={s.isBenchmark ? '6,4' : undefined} opacity={lineOpacityFor(s.key, s.isTotal, s.isBenchmark)} />
               ))}
             </g>
           ))}
@@ -579,7 +651,7 @@
             const valueStr = formatAxisValue(row.lastValue);
             const valueColor = row.lastValue >= 0 ? '#16a34a' : '#b91c1c';
             const pillColor = row.lastValue >= 0 ? '#dcfce7' : '#fee2e2'; // light green / light red
-            const labelWidth = estimateTextWidth(displayKey(row.key));
+            const labelWidth = estimateTextWidth(displayKey(row));
             // One transparent hit rect per row does all the hover work. An SVG
             // <text> is only hit-testable on its painted glyphs, so handlers on
             // the label text flicker as the pointer crosses gaps between
@@ -603,9 +675,9 @@
                   <rect x={labelLeftX - 6} y={row.labelY - 10} width={labelWidth + 12} height="14" rx="7" fill={pillColor} pointerEvents="none" />
                 )}
                 <text x={labelLeftX} y={row.labelY} fontSize="11" fontWeight="bold" fontFamily="Arial, Helvetica, sans-serif"
-                      fill={row.isTotal || isHovered ? '#1a1a1a' : '#4b5563'}
-                      opacity={row.isTotal ? 1 : opacityFor(row.key, false)} pointerEvents="none">
-                  {displayKey(row.key)}
+                      fill={row.isBenchmark ? row.color : (row.isTotal || isHovered ? '#1a1a1a' : '#4b5563')}
+                      opacity={row.isTotal ? 1 : opacityFor(row.key, false, row.isBenchmark)} pointerEvents="none">
+                  {displayKey(row)}
                 </text>
               </g>
             );
@@ -832,6 +904,8 @@
       const [chartsDays, setChartsDays] = useState(30); // 7, 30, or 'all'
       const [chartsMode, setChartsMode] = useState('percent'); // 'percent' | 'dollar'
       const [chartData, setChartData] = useState([]); // array of {name, currency, history}
+      const [chartBenchmarks, setChartBenchmarks] = useState([]); // [{symbol,label,proxy,points}]
+      const [selectedBenchmarks, setSelectedBenchmarks] = useState(['VFV.TO', 'XIC.TO']);
       const [fullscreenChart, setFullscreenChart] = useState(null); // { name, history } for fullscreen display
       const [fullscreenChartHeight, setFullscreenChartHeight] = useState(550); // fills available viewport height, capped at 2x base (1100)
 
@@ -1481,12 +1555,14 @@
         setChartsFile(filename);
         setChartsDays(days);
         setChartData([]);
+        setChartBenchmarks([]);
         setChartsLoading(true);
         try {
           const resp = await fetch(`/api/chart-data/${filename}?days=${days}`);
           const result = await resp.json();
           if (!resp.ok) throw new Error(result.error || 'Failed to load chart data');
           setChartData(result.charts);
+          setChartBenchmarks(result.benchmarks || []);
           // Keep the fullscreen view (if open) in sync with the reloaded data for its account
           setFullscreenChart(prev => prev ? (result.charts.find(c => c.name === prev.name) || prev) : prev);
         } catch (err) {
@@ -1494,6 +1570,35 @@
         } finally {
           setChartsLoading(false);
         }
+      };
+
+      // Benchmark toggle chips. Dashed index lines on the chart; hidden in
+      // Total Value mode, where the account total line is already dropped.
+      const renderBenchmarkControls = () => {
+        if (!chartBenchmarks.length || chartsMode === 'value') return null;
+        const toggle = (symbol) => setSelectedBenchmarks(prev =>
+          prev.includes(symbol) ? prev.filter(s => s !== symbol) : [...prev, symbol]);
+        return (
+          <div style={{display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '0.4rem', marginBottom: '0.4rem', flexWrap: 'wrap'}}>
+            <span style={{fontSize: '0.7rem', color: '#888'}}>Benchmarks:</span>
+            {chartBenchmarks.map(b => {
+              const active = selectedBenchmarks.includes(b.symbol);
+              const color = BENCHMARK_COLORS[b.symbol] || '#2563eb';
+              return (
+                <button key={b.symbol}
+                  title={`${b.label} via ${b.proxy} adjusted close, CAD`}
+                  onClick={() => toggle(b.symbol)}
+                  style={{padding: '0.25rem 0.7rem', fontSize: '0.75rem', borderRadius: '999px', cursor: 'pointer',
+                    border: `1px dashed ${color}`,
+                    background: active ? color : '#fff',
+                    color: active ? '#fff' : color,
+                    opacity: active ? 1 : 0.65}}>
+                  {b.label}
+                </button>
+              );
+            })}
+          </div>
+        );
       };
 
       // Cycle the fullscreen chart to the next/previous account within the current report
@@ -1912,6 +2017,7 @@
                               </button>
                             ))}
                           </div>
+                          {renderBenchmarkControls()}
                           {chartData[0].history && (
                             <div style={{fontSize: '0.7rem', color: '#999', marginBottom: '0.8rem'}}>
                               {formatDateRangeLabel(chartData[0].history)}
@@ -1921,7 +2027,7 @@
                             {chartData.map((chart) => (
                               <div key={chart.name} style={{position: 'relative', width: '100%', maxWidth: '800px', border: '1px solid #ddd', borderRadius: '4px', padding: '0.5rem'}}>
                                 <button onClick={() => setFullscreenChart(chart)} title="Expand fullscreen" style={{position: 'absolute', top: '0.6rem', right: '0.6rem', zIndex: 1, background: '#fff', border: '1px solid #ddd', borderRadius: '4px', width: '28px', height: '28px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', fontSize: '0.9rem', color: '#666'}}>⛶</button>
-                                <InteractiveChart name={chart.name} currency={chart.currency} history={chart.history} mode={chartsMode} days={chartsDays} />
+                                <InteractiveChart name={chart.name} currency={chart.currency} history={chart.history} mode={chartsMode} days={chartsDays} benchmarks={chartBenchmarks} selectedBenchmarks={selectedBenchmarks} />
                               </div>
                             ))}
                           </div>
@@ -1958,8 +2064,9 @@
                               </button>
                             ))}
                           </div>
+                          {renderBenchmarkControls()}
                           <div style={{background: '#fff', borderRadius: '4px', padding: '1rem', width: 'min(1150px, 95vw)'}}>
-                            <InteractiveChart name={fullscreenChart.name} currency={fullscreenChart.currency} history={fullscreenChart.history} mode={chartsMode} days={chartsDays} width={1100} height={fullscreenChartHeight} />
+                            <InteractiveChart name={fullscreenChart.name} currency={fullscreenChart.currency} history={fullscreenChart.history} mode={chartsMode} days={chartsDays} width={1100} height={fullscreenChartHeight} benchmarks={chartBenchmarks} selectedBenchmarks={selectedBenchmarks} />
                           </div>
                         </div>
                       )}
