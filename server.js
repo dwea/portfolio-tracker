@@ -30,6 +30,39 @@ if (!CRON_ENABLED) {
   console.log(`[Cron] Disabled — running on port ${PORT}, not the production port (3000).`);
 }
 
+// ── Config auto-sync to GitHub ─────────────────────────────────────────────
+// The GitHub repo is the shared source of truth for holdings: Muse reads
+// report configs from GitHub and has no inbound access to this machine.
+// So every config save/delete here commits and pushes reports/*.json
+// immediately, keeping GitHub current without a manual commit step.
+// Production instance only; failures log and never fail the save itself.
+// Runtime files (data/, charts, .preview-temp.json) are never staged.
+let configSyncQueue = Promise.resolve();
+function syncConfigsToGit(reason) {
+  if (!CRON_ENABLED) return;
+  configSyncQueue = configSyncQueue.then(async () => {
+    const git = (cmd) => execAsync(cmd, { cwd: __dirname, timeout: 60000 });
+    try {
+      await git('git add -A -- reports/');
+      const { stdout: staged } = await git('git diff --cached --name-only');
+      if (!staged.trim()) return;
+      await git('git commit -m "Update holdings and cash balances"');
+      try {
+        await git('git push origin HEAD');
+      } catch (pushErr) {
+        // Remote moved (e.g. a merged PR): rebase our config commit on top
+        // and retry once. Config files rarely conflict with code PRs.
+        console.warn('[ConfigSync] Push rejected, rebasing and retrying:', pushErr.message.split('\n')[0]);
+        await git('git pull --rebase origin main');
+        await git('git push origin HEAD');
+      }
+      console.log(`[ConfigSync] Pushed config change (${reason}): ${staged.trim().replace(/\n/g, ', ')}`);
+    } catch (err) {
+      console.error(`[ConfigSync] Failed (${reason}):`, err.message.split('\n').slice(0, 3).join(' '));
+    }
+  });
+}
+
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
 const UI_PASSWORD = process.env.UI_PASSWORD;
@@ -463,6 +496,7 @@ app.post('/api/reports/:filename', async (req, res) => {
 
     // Save to file
     await writeFile(filePath, JSON.stringify(reportDef, null, 2), 'utf-8');
+    syncConfigsToGit(`save ${filename}`);
 
     // Reschedule this report
     scheduleReport(reportDef);
@@ -499,6 +533,7 @@ app.delete('/api/reports/:filename', async (req, res) => {
 
     // Delete file
     await unlink(filePath);
+    syncConfigsToGit(`delete ${filename}`);
 
     res.json({ success: true, message: 'Report deleted' });
   } catch (error) {
@@ -889,6 +924,9 @@ app.get('/api/chart-data/:filename', async (req, res) => {
 
 // Start server
 app.listen(PORT, () => {
+  // Catch up any config edits made while the server was down (manual file
+  // edits, or saves from before auto-sync existed).
+  syncConfigsToGit('startup catch-up');
   console.log(`Portfolio Tracker Web Server`);
   console.log(`===============================`);
   console.log(`Server running at http://localhost:${PORT}`);
